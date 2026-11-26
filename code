@@ -1,0 +1,334 @@
+#include <Wire.h>
+#include <Adafruit_MCP23X17.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_ST7735.h>
+#include <SPI.h>
+#include <TM1637Display.h>
+
+// -------- TFT --------
+#define TFT_CS 10
+#define TFT_DC 8
+#define TFT_RST 9
+Adafruit_ST7735 tft = Adafruit_ST7735(TFT_CS, TFT_DC, TFT_RST);
+
+// -------- MCP --------
+Adafruit_MCP23X17 mcp;
+
+#define ROWS 6
+#define COLS 6
+
+int rowPins[ROWS] = {0,1,2,3,4,5};
+int colPins[COLS] = {8,9,10,11,12,13};
+
+// -------- Shift Register --------
+#define DATA 6
+#define LATCH 5
+#define CLOCK 4
+
+// -------- TM1637 --------
+#define CLK_7 3
+#define DIO_7 2
+TM1637Display display(CLK_7, DIO_7);
+
+// -------- Buzzer --------
+#define BUZZER A1
+
+// -------- Sudoku --------
+int sudoku[6][6] = {
+  {1,2,0,4,0,6},
+  {0,5,6,0,2,0},
+  {2,3,1,0,0,4},
+  {0,6,0,2,3,0},
+  {3,1,2,0,4,0},
+  {0,0,5,3,0,0}
+};
+
+int solution[6][6] = {
+  {1,2,3,4,5,6},
+  {4,5,6,1,2,3},
+  {2,3,1,5,6,4},
+  {5,6,4,2,3,1},
+  {3,1,2,6,4,5},
+  {6,4,5,3,1,2}
+};
+
+int selectedRow=-1, selectedCol=-1, pressValue=0;
+bool gameOver=false;
+unsigned long startTime;
+int lastButton=-1, samePressCount=0;
+
+// ================= MATRIX READ (FIXED) =================
+bool readMatrix(int &outRow, int &outCol){
+
+  for(int r=0; r<ROWS; r++){
+
+    // Reset all rows HIGH
+    for(int i=0; i<ROWS; i++){
+      mcp.digitalWrite(rowPins[i], HIGH);
+    }
+
+    // Activate one row
+    mcp.digitalWrite(rowPins[r], LOW);
+
+    delayMicroseconds(500);
+
+    for(int c=0; c<COLS; c++){
+
+      if(mcp.digitalRead(colPins[c]) == LOW){
+
+        delay(30); // debounce
+
+        if(mcp.digitalRead(colPins[c]) == LOW){
+
+          outRow = r;
+          outCol = c;
+
+          Serial.print("Pressed: Row=");
+          Serial.print(r);
+          Serial.print(" Col=");
+          Serial.println(c);
+
+          // wait release
+          while(mcp.digitalRead(colPins[c]) == LOW){
+            delay(5);
+          }
+
+          delay(50);
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+// ================= LED =================
+void glowLEDByCount(int id){
+
+  if(id==lastButton) samePressCount++;
+  else samePressCount=1;
+
+  if(samePressCount>6) samePressCount=6;
+
+  lastButton=id;
+
+  digitalWrite(LATCH,LOW);
+  shiftOut(DATA,CLOCK,MSBFIRST,1<<(samePressCount-1));
+  digitalWrite(LATCH,HIGH);
+
+  delay(80);
+
+  digitalWrite(LATCH,LOW);
+  shiftOut(DATA,CLOCK,MSBFIRST,0);
+  digitalWrite(LATCH,HIGH);
+}
+
+// ================= TIMER =================
+void updateTimer(){
+
+  int rem = 300 - (millis()-startTime)/1000;
+
+  if(rem<=0){
+  gameOver=true;
+
+  tft.fillScreen(ST77XX_RED);
+  tft.setTextColor(ST77XX_WHITE);
+  tft.setTextSize(2);
+  tft.setCursor(20,50);
+  tft.print("TIME UP!");
+
+ // 🔊 TWO LONG BEEPS
+for(int i=0;i<2;i++){
+  tone(BUZZER, 1500);
+  delay(1000);
+  noTone(BUZZER);
+  delay(300);
+}
+
+  return;
+}
+
+  int m=rem/60, s=rem%60;
+  display.showNumberDecEx(m*100+s,0b01000000,true);
+}
+
+// ================= GRID =================
+void drawGrid(){
+
+  tft.fillScreen(ST77XX_BLACK);
+
+  for(int i=0;i<=6;i++){
+    tft.drawLine(0,i*20,120,i*20,ST77XX_CYAN);
+    tft.drawLine(i*20,0,i*20,120,ST77XX_CYAN);
+  }
+
+  tft.setTextSize(2);
+
+  for(int r=0;r<6;r++){
+    for(int c=0;c<6;c++){
+      if(sudoku[r][c]!=0){
+        tft.setCursor(c*20+7,r*20+5);
+        tft.setTextColor(ST77XX_YELLOW);
+        tft.print(sudoku[r][c]);
+      }
+    }
+  }
+}
+
+// ================= CHECK WIN =================
+bool checkWin(){
+  for(int r=0;r<6;r++){
+    for(int c=0;c<6;c++){
+      if(sudoku[r][c]!=solution[r][c])
+        return false;
+    }
+  }
+  return true;
+}
+
+// ================= SETUP =================
+void setup(){
+
+  Serial.begin(9600);
+
+  Wire.begin();
+  mcp.begin_I2C(0x20);
+
+  for(int i=0;i<ROWS;i++){
+    mcp.pinMode(rowPins[i], OUTPUT);
+    mcp.digitalWrite(rowPins[i], HIGH);
+  }
+
+  for(int i=0;i<COLS;i++){
+    mcp.pinMode(colPins[i], INPUT_PULLUP);
+  }
+
+  pinMode(DATA,OUTPUT);
+  pinMode(LATCH,OUTPUT);
+  pinMode(CLOCK,OUTPUT);
+  pinMode(BUZZER,OUTPUT);
+
+  display.setBrightness(7);
+
+  tft.initR(INITR_BLACKTAB);
+  tft.setRotation(1);
+
+  // -------- SCREEN 1 (WELCOME) --------
+  tft.fillScreen(ST77XX_BLACK);
+  tft.drawRect(0,0,160,128,ST77XX_CYAN);
+
+  tft.setTextColor(ST77XX_YELLOW);
+  tft.setTextSize(2);
+  tft.setCursor(15,20);
+  tft.print("MATRIX");
+
+  tft.setTextColor(ST77XX_GREEN);
+  tft.setCursor(20,45);
+  tft.print("PUZZLE");
+
+  tft.setTextColor(ST77XX_WHITE);
+  tft.setTextSize(1);
+  tft.setCursor(35,75);
+  tft.print("SMART GAME");
+
+  for(int i=0;i<120;i+=10){
+    tft.fillRect(20+i,100,8,8,ST77XX_BLUE);
+    delay(100);
+  }
+
+  delay(1000);
+
+  // -------- SCREEN 2 (RULES) --------
+  tft.fillScreen(ST77XX_BLUE);
+
+  tft.fillRect(0,0,160,20,ST77XX_RED);
+  tft.setTextColor(ST77XX_WHITE);
+  tft.setCursor(40,5);
+  tft.print("GAME RULES");
+
+  tft.setTextColor(ST77XX_YELLOW);
+  tft.setCursor(10,30); tft.print("> Use numbers 1-6");
+  tft.setCursor(10,45); tft.print("> No repeat in row");
+  tft.setCursor(10,60); tft.print("> No repeat in col");
+  tft.setCursor(10,75); tft.print("> 5 min timer");
+  tft.setCursor(10,90); tft.print("> Accuracy matters!");
+
+  tft.drawLine(0,110,160,110,ST77XX_WHITE);
+  tft.setCursor(30,115);
+  tft.print("GET READY...");
+
+  for(int i=500;i<=1500;i+=200){
+    tone(BUZZER,i);
+    delay(100);
+  }
+  noTone(BUZZER);
+
+  delay(2000);
+
+  // -------- GAME START --------
+  drawGrid();
+  startTime=millis();
+}
+
+// ================= LOOP =================
+void loop(){
+
+  if(gameOver) return;
+
+  updateTimer();
+
+  int r,c;
+
+  if(readMatrix(r,c)){
+
+    int newR = 5 - c;
+    int newC = r;
+
+    r=newR;
+    c=newC;
+
+    glowLEDByCount(r*6+c);
+
+    if(sudoku[r][c]!=0) return;
+
+    if(r!=selectedRow || c!=selectedCol){
+      selectedRow=r;
+      selectedCol=c;
+      pressValue=1;
+    } else {
+      pressValue++;
+      if(pressValue>6) pressValue=1;
+    }
+
+    // Highlight cell
+    tft.fillRect(c*20,r*20,20,20,ST77XX_BLACK);
+    tft.drawRect(c*20,r*20,20,20,ST77XX_YELLOW);
+
+    tft.setCursor(c*20+7,r*20+5);
+    tft.setTextSize(2);
+
+    if(pressValue==solution[r][c]){
+      tft.setTextColor(ST77XX_GREEN);
+      sudoku[r][c]=pressValue;
+    } else {
+      tft.setTextColor(ST77XX_RED);
+    }
+
+    tft.print(pressValue);
+
+    if(checkWin()){
+      gameOver=true;
+
+      tft.fillScreen(ST77XX_GREEN);
+      tft.setTextColor(ST77XX_WHITE);
+      tft.setTextSize(2);
+      tft.setCursor(25,50);
+      tft.print("YOU WIN!");
+tft.fillTriangle(60,60, 70,80, 50,80, ST77XX_YELLOW);
+      tft.fillTriangle(60,90, 70,70, 50,70, ST77XX_YELLOW);
+      tone(BUZZER,1500);
+      delay(1000);
+      noTone(BUZZER);
+    }
+  }
+}
